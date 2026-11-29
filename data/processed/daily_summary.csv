@@ -1,0 +1,11 @@
+station,days,valid_days_%,longest_gap_days,days_any_capped_%,days_6plus_capped_hrs_%,max_daily_mean
+anand_vihar,2557,87.7,17,18.1,5.1,672.6
+ashok_vihar,2557,93.7,8,8.9,2.3,676.2
+bawana,2557,95.7,8,13.1,3.2,601.6
+dtu,2557,94.9,7,9.9,2.1,500.0
+ihbas,2557,94.0,8,3.7,0.8,475.8
+ito,2557,93.2,18,5.3,1.6,500.0
+nsit_dwarka,2557,96.7,6,7.4,0.8,466.9
+shadipur,2557,97.7,7,9.2,1.1,586.9
+sirifort,2557,91.6,97,2.9,0.7,637.7
+wazirpur,2557,91.8,8,12.0,3.4,675.1
