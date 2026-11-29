@@ -15,6 +15,14 @@ venv/
 *.h5
 *.keras
 
+# Editor and secrets
+.vscode/
+.env
+
 # Temporary files
 .DS_Store
 Thumbs.db
+
+# Data kept out of git (raw OpenCity files and merged hourly files)
+data/raw/*.csv
+data/interim/
