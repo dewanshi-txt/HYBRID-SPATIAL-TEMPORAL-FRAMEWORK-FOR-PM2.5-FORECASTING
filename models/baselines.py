@@ -2,14 +2,16 @@
 Baselines for 1-day-ahead PM2.5 forecasting (Anand Vihar): Persistence, Ridge, RF, XGBoost.
 PM2.5-only. Two variants: "single" (own history) and "multi" (adds the other 5 stations' lags).
 
-Evaluation protocol (paper-style):
+Evaluation protocol:
   * chronological split by DATE: test = last 370 days (as in the base paper), val = 15% of days before it, train = rest
   * causal imputation only: forward-fill limited to 2 days (never backward-fill / interpolate)
-  * ALL models scored on the same test days: target(t+1) and today(t) both really observed
+  * BOTH variants and ALL models are scored on exactly the same test days
+    (target(t+1) observed, today(t) observed, and features available for both variants)
   * scaler (Ridge) fitted on train only; hyper-parameters chosen on validation; final models refit on train+val
-  * metrics: RMSE, MAE, MAPE, R2, skill vs persistence, block-bootstrap 95% CI for RMSE, winter/non-winter RMSE
+  * metrics: RMSE, MAE, MAPE, R2, skill vs persistence, block-bootstrap 95% CI for RMSE,
+    PAIRED block-bootstrap 95% CI for (RMSE_model - RMSE_persistence), winter / non-winter RMSE
 Input: daily_pm25.csv (wide: date + one column per station, raw ug/m3, blanks = missing)
-Run:   python baselines.py
+Run:   python baselines.py   (from the models/ folder)
 """
 import numpy as np
 import pandas as pd
@@ -29,7 +31,7 @@ FFILL_LIMIT = 2       # max consecutive days a gap may be forward-filled (causal
 TEST_DAYS = 370       # same test length as the base paper
 VAL_FRAC = 0.15
 SEEDS = [42, 43, 44]  # RF / XGBoost are re-fitted with each seed; metrics reported as mean
-N_BOOT, BLOCK = 1000, 7
+N_BOOT, BLOCK = 2000, 7
 # ----------------------------------------------------------------------
 
 
@@ -47,8 +49,8 @@ def build(df, multi):
     X["roll_mean_7"] = y_f.rolling(7, min_periods=4).mean()
     X["roll_std_7"] = y_f.rolling(7, min_periods=4).std()
     nxt = df.index + pd.Timedelta(days=1)         # calendar of the day being predicted
-    X["dow_sin"], X["dow_cos"] = np.sin(2*np.pi*nxt.dayofweek/7), np.cos(2*np.pi*nxt.dayofweek/7)
-    X["doy_sin"], X["doy_cos"] = np.sin(2*np.pi*nxt.dayofyear/365.25), np.cos(2*np.pi*nxt.dayofyear/365.25)
+    X["dow_sin"], X["dow_cos"] = np.sin(2*np.pi*nxt.day_of_week/7), np.cos(2*np.pi*nxt.day_of_week/7)
+    X["doy_sin"], X["doy_cos"] = np.sin(2*np.pi*nxt.day_of_year/365.25), np.cos(2*np.pi*nxt.day_of_year/365.25)
     if multi:
         for c in df.columns:
             if c != TARGET:
@@ -67,38 +69,47 @@ def split_dates(index):
     return val_start, test_start
 
 
-def metrics(y, p):
-    return {"RMSE": float(np.sqrt(mean_squared_error(y, p))),
-            "MAE": float(mean_absolute_error(y, p)),
-            "MAPE": float(np.mean(np.abs((y - p) / y)) * 100),
-            "R2": float(r2_score(y, p))}
-
-
-def block_bootstrap_rmse(y, p, rng):
-    n = len(y); nb = int(np.ceil(n / BLOCK)); out = []
-    for _ in range(N_BOOT):
-        starts = rng.integers(0, n - BLOCK + 1, nb)
-        idx = np.concatenate([np.arange(s, s + BLOCK) for s in starts])[:n]
-        out.append(np.sqrt(np.mean((y[idx] - p[idx]) ** 2)))
-    return np.percentile(out, [2.5, 97.5])
+def prepare(df, multi):
+    X, y, today = build(df, multi)
+    ok = pd.concat([X, y.rename("y"), today.rename("pers")], axis=1).dropna()
+    val_start, test_start = split_dates(df.index)
+    return {"cols": list(X.columns),
+            "tr": ok[ok.index < val_start],
+            "va": ok[(ok.index >= val_start) & (ok.index < test_start)],
+            "te": ok[ok.index >= test_start]}
 
 
 def rmse(a, b):
     return float(np.sqrt(mean_squared_error(a, b)))
 
 
-def run_variant(df, multi):
-    name = "multi" if multi else "single"
-    X, y, today = build(df, multi)
-    val_start, test_start = split_dates(df.index)
-    full = pd.concat([X, y.rename("y"), today.rename("pers")], axis=1)
+def metrics(y, p):
+    return {"RMSE": rmse(y, p),
+            "MAE": float(mean_absolute_error(y, p)),
+            "MAPE": float(np.mean(np.abs((y - p) / y)) * 100),
+            "R2": float(r2_score(y, p))}
 
-    # common evaluation mask: features exist, next-day target observed, today's raw value observed
-    ok = full.dropna()
-    tr = ok[ok.index < val_start]
-    va = ok[(ok.index >= val_start) & (ok.index < test_start)]
-    te = ok[ok.index >= test_start]
-    cols = list(X.columns)
+
+def boot_indices(n, rng):
+    nb = int(np.ceil(n / BLOCK))
+    for _ in range(N_BOOT):
+        starts = rng.integers(0, n - BLOCK + 1, nb)
+        yield np.concatenate([np.arange(s, s + BLOCK) for s in starts])[:n]
+
+
+def bootstrap_cis(y, p, p_pers, seed=0):
+    """95% CI of the model's RMSE, and PAIRED 95% CI of RMSE(model) - RMSE(persistence)."""
+    rng = np.random.default_rng(seed)
+    e_m, e_p = (y - p) ** 2, (y - p_pers) ** 2
+    r_m, diff = [], []
+    for idx in boot_indices(len(y), rng):
+        a, b = np.sqrt(e_m[idx].mean()), np.sqrt(e_p[idx].mean())
+        r_m.append(a); diff.append(a - b)
+    return np.percentile(r_m, [2.5, 97.5]), np.percentile(diff, [2.5, 97.5])
+
+
+def run_variant(name, prep, te):
+    cols, tr, va = prep["cols"], prep["tr"], prep["va"]
     print(f"\n########## VARIANT: {name} ({len(cols)} features) ##########")
     print(f"train={len(tr)}  val={len(va)}  test={len(te)} (of {TEST_DAYS} calendar days)")
     print(f"test: {te.index.min().date()} -> {te.index.max().date()}")
@@ -139,18 +150,22 @@ def run_variant(df, multi):
     print(f"XGBoost n_estimators={best_n}")
 
     # ---- evaluation ----
-    rng = np.random.default_rng(0)
     yv = yte.values
     winter = te.index.month.isin([11, 12, 1, 2])
-    pers_rmse = rmse(yv, preds["Persistence"])
+    pers = np.asarray(preds["Persistence"])
+    pers_rmse = rmse(yv, pers)
     rows = []
     for k, p in preds.items():
+        p = np.asarray(p)
         r = metrics(yv, p)
-        lo, hi = block_bootstrap_rmse(yv, np.asarray(p), rng)
-        r.update({"RMSE_CI95": f"[{lo:.1f}, {hi:.1f}]",
+        ci, dci = bootstrap_cis(yv, p, pers)
+        r.update({"RMSE_CI95": f"[{ci[0]:.1f}, {ci[1]:.1f}]",
                   "Skill_vs_pers_%": 100 * (1 - r["RMSE"] / pers_rmse),
-                  "RMSE_winter": rmse(yv[winter], np.asarray(p)[winter]),
-                  "RMSE_other": rmse(yv[~winter], np.asarray(p)[~winter])})
+                  "dRMSE_vs_pers": r["RMSE"] - pers_rmse,
+                  "dRMSE_CI95": "-" if k == "Persistence" else f"[{dci[0]:.1f}, {dci[1]:.1f}]",
+                  "Signif_vs_pers": "-" if k == "Persistence" else ("YES" if (dci[0] > 0 or dci[1] < 0) else "no"),
+                  "RMSE_winter": rmse(yv[winter], p[winter]),
+                  "RMSE_other": rmse(yv[~winter], p[~winter])})
         if k in seed_rmse:
             r["RMSE_seed_mean±std"] = f"{np.mean(seed_rmse[k]):.2f}±{np.std(seed_rmse[k]):.2f}"
         rows.append(pd.Series(r, name=k))
@@ -167,8 +182,11 @@ def run_variant(df, multi):
 def main():
     df = load(DATA_PATH)
     print(f"Loaded {df.shape}, missing % in target = {df[TARGET].isna().mean()*100:.1f}")
-    for multi in (False, True):
-        run_variant(df, multi)
+    prep = {"single": prepare(df, False), "multi": prepare(df, True)}
+    common = prep["single"]["te"].index.intersection(prep["multi"]["te"].index)
+    print(f"Common test days used for BOTH variants: {len(common)}")
+    for name in ("single", "multi"):
+        run_variant(name, prep[name], prep[name]["te"].loc[common])
 
 
 if __name__ == "__main__":
